@@ -1,0 +1,6 @@
+{
+  "name": "StudyBuddy",
+  "description": "AI study assistant for students of all levels and subjects. Turn notes, files, photos, or topics into summaries, interactive quizzes, flashcards, step-by-step explanations, study plans, and organised notes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
