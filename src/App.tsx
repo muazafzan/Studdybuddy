@@ -6,6 +6,7 @@ import { StudyStage } from "./components/StudyStage";
 import { UI_COPY } from "./lib/i18n";
 import type {
   QuizFocus,
+  RetryStatus,
   SavedSession,
   StudyLanguage,
   StudyMode,
@@ -64,6 +65,7 @@ export default function App() {
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
 
   const [isLoading, setIsLoading] = useState(false);
+  const [retryStatus, setRetryStatus] = useState<RetryStatus | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
   const [result, setResult] = useState<StudyResult | null>(null);
@@ -83,8 +85,26 @@ export default function App() {
   const [savedOpen, setSavedOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const inFlightRef = useRef(false);
+  const retryIntervalRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const t = UI_COPY[language];
+
+  function clearCountdown() {
+    if (retryIntervalRef.current !== null) {
+      window.clearInterval(retryIntervalRef.current);
+      retryIntervalRef.current = null;
+    }
+    setRetryStatus(null);
+  }
+
+  useEffect(() => {
+    return () => {
+      clearCountdown();
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -141,6 +161,10 @@ export default function App() {
   }
 
   function handleNewSession() {
+    clearCountdown();
+    abortRef.current?.abort();
+    inFlightRef.current = false;
+    setIsLoading(false);
     attachments.forEach((att) => {
       if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
     });
@@ -152,9 +176,56 @@ export default function App() {
     textareaRef.current?.focus();
   }
 
+  function startRetryCountdown(event: {
+    attempt: number;
+    maxRetries: number;
+    waitSeconds: number;
+    model: string;
+  }) {
+    clearCountdown();
+    setRetryStatus({
+      attempt: event.attempt,
+      maxRetries: event.maxRetries,
+      secondsLeft: event.waitSeconds,
+      switchingModel: event.model !== "gemini-4-hydrogen",
+    });
+    retryIntervalRef.current = window.setInterval(() => {
+      setRetryStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              secondsLeft: prev.secondsLeft > 1 ? prev.secondsLeft - 1 : 0,
+            }
+          : null
+      );
+    }, 1000);
+  }
+
+  function applyStudyResult(generated: StudyResult) {
+    clearCountdown();
+    setResult(generated);
+    setResultMeta({ language, eli15 });
+
+    const session: SavedSession = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: new Date().toISOString(),
+      mode,
+      language,
+      eli15,
+      promptSnippet:
+        notesText.trim().slice(0, 140) ||
+        attachments.map((a) => a.name).join(", "),
+      result: generated,
+    };
+    setSavedSessions((prev) => [session, ...prev].slice(0, 20));
+  }
+
   async function handleGenerate() {
+    if (inFlightRef.current) return;
+
     setValidationError(null);
     setApiError(null);
+    clearCountdown();
 
     const hasMaterial = notesText.trim().length > 0 || attachments.length > 0;
 
@@ -163,11 +234,19 @@ export default function App() {
       return;
     }
 
+    inFlightRef.current = true;
     setIsLoading(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
       const res = await fetch("/api/study", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        signal: controller.signal,
         body: JSON.stringify({
           mode,
           quizFocus,
@@ -182,31 +261,79 @@ export default function App() {
         }),
       });
 
+      const contentType = res.headers.get("content-type") ?? "";
+      if (contentType.includes("text/event-stream") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let receivedTerminalEvent = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let boundary = buffer.indexOf("\n\n");
+          while (boundary !== -1) {
+            const rawChunk = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            boundary = buffer.indexOf("\n\n");
+
+            const dataLine = rawChunk
+              .split("\n")
+              .find((line) => line.startsWith("data: "));
+            if (!dataLine) continue;
+
+            const event = JSON.parse(dataLine.slice(6)) as {
+              type: string;
+              attempt?: number;
+              maxRetries?: number;
+              waitSeconds?: number;
+              model?: string;
+              result?: StudyResult;
+              error?: string;
+            };
+
+            if (event.type === "retry") {
+              startRetryCountdown({
+                attempt: event.attempt ?? 1,
+                maxRetries: event.maxRetries ?? 3,
+                waitSeconds: event.waitSeconds ?? 5,
+                model: event.model ?? "gemini-4-hydrogen",
+              });
+            } else if (event.type === "result" && event.result) {
+              receivedTerminalEvent = true;
+              applyStudyResult(event.result);
+            } else if (event.type === "error") {
+              receivedTerminalEvent = true;
+              clearCountdown();
+              setApiError(event.error || t.errors.generic);
+            }
+          }
+        }
+
+        if (!receivedTerminalEvent) {
+          clearCountdown();
+          setApiError(t.errors.generic);
+        }
+        return;
+      }
+
       const json = await res.json();
       if (!res.ok || !json.result) {
         setApiError(json.error || t.errors.generic);
         return;
       }
-
-      const generated = json.result as StudyResult;
-      setResult(generated);
-      setResultMeta({ language, eli15 });
-
-      const session: SavedSession = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        createdAt: new Date().toISOString(),
-        mode,
-        language,
-        eli15,
-        promptSnippet:
-          notesText.trim().slice(0, 140) ||
-          attachments.map((a) => a.name).join(", "),
-        result: generated,
-      };
-      setSavedSessions((prev) => [session, ...prev].slice(0, 20));
-    } catch {
+      applyStudyResult(json.result as StudyResult);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      clearCountdown();
       setApiError(t.errors.generic);
     } finally {
+      clearCountdown();
+      inFlightRef.current = false;
       setIsLoading(false);
     }
   }
@@ -262,6 +389,7 @@ export default function App() {
               language={language}
               onLanguageChange={setLanguage}
               isLoading={isLoading}
+              retryStatus={retryStatus}
               validationError={validationError}
               onGenerate={handleGenerate}
               textareaRef={textareaRef}
@@ -274,6 +402,7 @@ export default function App() {
               language={result ? resultMeta.language : language}
               eli15={result ? resultMeta.eli15 : eli15}
               isLoading={isLoading}
+              retryStatus={retryStatus}
               error={apiError}
               result={result}
             />

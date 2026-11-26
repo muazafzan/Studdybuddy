@@ -15,6 +15,7 @@ import {
 import type { UIStrings } from "../lib/i18n";
 import type {
   QuizFocus,
+  RetryStatus,
   StudyLanguage,
   StudyMode,
   UploadedAttachment,
@@ -36,6 +37,7 @@ interface InputPanelProps {
   language: StudyLanguage;
   onLanguageChange: (lang: StudyLanguage) => void;
   isLoading: boolean;
+  retryStatus: RetryStatus | null;
   validationError: string | null;
   onGenerate: () => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
@@ -91,6 +93,7 @@ export function InputPanel({
   language,
   onLanguageChange,
   isLoading,
+  retryStatus,
   validationError,
   onGenerate,
   textareaRef,
@@ -391,7 +394,14 @@ export function InputPanel({
         {isLoading ? (
           <>
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
-            <span>{t.generatingButton}</span>
+            <span className="tabular-nums">
+              {retryStatus !== null
+                ? t.retryingButton
+                    .replace("{attempt}", String(retryStatus.attempt))
+                    .replace("{max}", String(retryStatus.maxRetries))
+                    .replace("{s}", String(retryStatus.secondsLeft))
+                : t.generatingButton}
+            </span>
           </>
         ) : (
           <span>{t.generateButton}</span>

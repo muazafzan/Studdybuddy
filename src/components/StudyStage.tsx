@@ -2,7 +2,7 @@ import { useState } from "react";
 import { AlertCircle, Check, Copy, Download, ShieldCheck } from "lucide-react";
 import { resultToMarkdown } from "../lib/exportMarkdown";
 import type { UIStrings } from "../lib/i18n";
-import type { StudyLanguage, StudyResult } from "../types/study";
+import type { RetryStatus, StudyLanguage, StudyResult } from "../types/study";
 import { FlashcardsView } from "./views/FlashcardsView";
 import { QuizView } from "./views/QuizView";
 import {
@@ -18,6 +18,7 @@ interface StudyStageProps {
   language: StudyLanguage;
   eli15: boolean;
   isLoading: boolean;
+  retryStatus: RetryStatus | null;
   error: string | null;
   result: StudyResult | null;
 }
@@ -27,6 +28,7 @@ export function StudyStage({
   language,
   eli15,
   isLoading,
+  retryStatus,
   error,
   result,
 }: StudyStageProps) {
@@ -73,7 +75,17 @@ export function StudyStage({
             <h2 className="font-display text-lg font-semibold text-slate-900">
               {t.loadingTitle}
             </h2>
-            <p className="text-sm text-slate-500">{t.loadingSubtitle}</p>
+            <p className="text-sm text-slate-600 tabular-nums">
+              {retryStatus !== null
+                ? (retryStatus.switchingModel
+                    ? t.retryingFallbackSubtitle
+                    : t.retryingSubtitle
+                  )
+                    .replace("{attempt}", String(retryStatus.attempt))
+                    .replace("{max}", String(retryStatus.maxRetries))
+                    .replace("{s}", String(retryStatus.secondsLeft))
+                : t.loadingSubtitle}
+            </p>
           </div>
           <div className="space-y-3 animate-pulse">
             <div className="h-4 w-3/4 rounded bg-slate-200" />

@@ -143,3 +143,11 @@ export interface SavedSession {
   promptSnippet: string;
   result: StudyResult;
 }
+
+export interface RetryStatus {
+  attempt: number;
+  maxRetries: number;
+  secondsLeft: number;
+  switchingModel: boolean;
+}
+

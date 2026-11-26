@@ -4,14 +4,18 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import mammoth from "mammoth";
-import { GoogleGenAI, Type } from "@google/genai";
-import type { GenerateContentResponse, Part } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import type { Part } from "@google/genai";
+import {
+  callGeminiWithRetry,
+  extractErrorDetails,
+  PRIMARY_GEMINI_MODEL,
+} from "./server-retry.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_NAME = "gemini-4-hydrogen";
 
 const ALLOWED_MODES = new Set([
   "summary",
@@ -66,33 +70,6 @@ function getGenAIClient(): GoogleGenAI {
       },
     },
   });
-}
-
-async function callGeminiWithRetry(
-  fn: () => Promise<GenerateContentResponse>,
-  retries = 2
-): Promise<GenerateContentResponse> {
-  let attempt = 0;
-  let lastError: unknown;
-  while (attempt <= retries) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      lastError = err;
-      const status =
-        typeof err === "object" && err !== null && "status" in err
-          ? Number((err as { status?: number }).status)
-          : 0;
-      const isTransient = status === 429 || status === 503 || status === 500;
-      if (!isTransient || attempt === retries) {
-        throw err;
-      }
-      const delayMs = 600 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      attempt += 1;
-    }
-  }
-  throw lastError;
 }
 
 function getResponseSchema(mode: string) {
@@ -322,26 +299,22 @@ function buildSystemInstruction(
   eli15: boolean,
   hasSourceMaterial: boolean
 ): string {
-  const langLabel =
-    language === "ms"
-      ? "Bahasa Malaysia (clear, natural Malaysian academic/student Malay)"
-      : "English";
+  const langLabel = language === "ms" ? "Bahasa Malaysia" : "English";
 
   const simplicityRule = eli15
-    ? "EASIER EXPLANATION MODE IS ON: Explain everything in very simple words and short, clear sentences so it is much easier to understand. Use everyday analogies where helpful and avoid dense jargon—if a technical term is in the material, immediately explain what it means in plain words."
-    : "STANDARD LEVEL: Use clear, well-structured academic language suited for a student studying this subject.";
+    ? "Explain everything in very simple words and short sentences so it is easy to understand."
+    : "Use clear, well-structured language suited for students.";
 
   const groundingRule = hasSourceMaterial
-    ? "STRICT SOURCE GROUNDING: You MUST ONLY use facts, concepts, numbers, dates, and definitions present in the student's provided notes, files, or photos. Do NOT invent facts, pull in unverified outside trivia, or fill gaps with guesses. If a detail is missing or illegible in the uploaded material, state that clearly in `sourceNote` (and in `unclearOrMissing` for organised notes) instead of making it up."
-    : "TOPIC / QUESTION GROUNDING: The student entered a topic or question without attaching source notes. Give an accurate, foundational explanation strictly adhering to established facts—do NOT invent fake statistics, fabricated quotes, or made-up citations. Note clearly in `sourceNote` that no notes/files were attached.";
+    ? "Use ONLY the provided material. Do NOT invent facts. Note any gaps in sourceNote."
+    : "Answer accurately without inventing facts, quotes, or citations. Note in sourceNote that no source notes were attached.";
 
   return [
-    "You are StudyBuddy, a patient, accurate AI study assistant for students of all levels and subjects.",
-    `OUTPUT LANGUAGE: Write ALL fields (titles, headings, questions, options, answers, explanations, hints, tasks, and sourceNote) in ${langLabel}.`,
+    `You are StudyBuddy. Write all fields in ${langLabel}.`,
     simplicityRule,
     groundingRule,
-    "Return valid JSON matching the requested schema.",
-  ].join("\n\n");
+    "Return valid JSON matching the schema.",
+  ].join(" ");
 }
 
 function buildModePrompt(
@@ -356,83 +329,49 @@ function buildModePrompt(
   switch (mode) {
     case "summary":
       taskPrompt =
-        "Create a clear, structured study summary with an overview, key takeaways, and key terms/definitions extracted strictly from the material.";
+        "Summarise the material with an overview, key takeaways, and key terms/definitions.";
       break;
     case "quiz":
       if (quizFocus === "mcq") {
         taskPrompt =
-          "Create an interactive quiz with 6 multiple-choice (mcq) questions. Each MCQ must have 4 options and `correctAnswer` must match one of the options verbatim.";
+          "Create 6 MCQ questions (4 options each; correctAnswer matches one option verbatim).";
       } else if (quizFocus === "true_false") {
-        taskPrompt = `Create an interactive quiz with 6 true/false (true_false) questions. Each must have options ${tfValues} and \`correctAnswer\` matching one verbatim.`;
+        taskPrompt = `Create 6 true/false questions (options ${tfValues}; correctAnswer matches one verbatim).`;
       } else if (quizFocus === "short_answer") {
         taskPrompt =
-          "Create an interactive quiz with 5 short-answer (short_answer) questions (with empty options array `[]`) and concise model answers grounded in the material.";
+          "Create 5 short-answer questions (options: []) with concise model answers.";
       } else {
-        taskPrompt = `Create a balanced interactive quiz of 6 to 8 questions covering all three types: multiple-choice ('mcq' with 4 options), true/false ('true_false' with options ${tfValues}), and short answer ('short_answer' with empty options array []). Ensure every \`correctAnswer\` for mcq and true_false matches one of its \`options\` verbatim.`;
+        taskPrompt = `Create 6 to 8 mixed questions: mcq (4 options), true_false (options ${tfValues}), and short_answer (options: []).`;
       }
       break;
     case "flashcards":
       taskPrompt =
-        "Create 6 to 10 high-yield flashcards. Each card should test one clear concept, term, formula, or cause-effect relationship from the material, with a concise answer and a helpful hint.";
+        "Create 6 to 10 flashcards (front prompt, concise back answer, short hint).";
       break;
     case "steps":
       taskPrompt =
-        "Break down the provided material or question into a logical, numbered step-by-step explanation so a student can follow each concept or solution stage from start to finish.";
+        "Explain the material or problem in clear numbered steps with a key takeaway per step.";
       break;
     case "plan":
       taskPrompt =
-        "Build a practical, actionable study plan divided into focused study blocks/sessions covering everything in the provided material, with concrete active-recall tasks and realistic durations.";
+        "Create a structured study plan with focused blocks, durations, and concrete tasks.";
       break;
     case "organise":
       taskPrompt =
-        "Organise and clean up the messy notes into structured sections with clear headings, concise summaries, clean bullet points, and extracted definitions. Flag any incomplete or ambiguous fragments in `unclearOrMissing` rather than inventing missing content.";
+        "Organise these notes into clean sections with short bullets, extracted terms, and any unclear parts in unclearOrMissing.";
       break;
     case "custom":
     default:
       taskPrompt =
-        "Fulfill the student's open request below using clear, well-organised sections and bullet points while strictly respecting the grounding rules.";
+        "Answer the request with clear sections and bullet points.";
       break;
   }
 
   if (customRequest.trim()) {
-    taskPrompt += `\n\nSTUDENT'S SPECIFIC REQUEST / EXTRA INSTRUCTIONS:\n${customRequest.trim()}`;
+    taskPrompt += `\nRequest: ${customRequest.trim()}`;
   }
 
   return taskPrompt;
-}
-
-function mapGeminiError(err: unknown): { status: number; message: string } {
-  if (err instanceof Error && err.message === "MISSING_API_KEY") {
-    return {
-      status: 500,
-      message:
-        "Gemini API key is not configured yet. Please check Settings > Secrets to set GEMINI_API_KEY.",
-    };
-  }
-  const status =
-    typeof err === "object" && err !== null && "status" in err
-      ? Number((err as { status?: number }).status)
-      : 500;
-  const rawMsg =
-    err instanceof Error ? err.message : "Unexpected server error while calling Gemini.";
-
-  if (status === 403 || rawMsg.includes("PERMISSION_DENIED") || rawMsg.includes("API_KEY_INVALID")) {
-    return {
-      status: 403,
-      message:
-        "The Gemini API key appears invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.",
-    };
-  }
-  if (status === 429 || rawMsg.includes("RESOURCE_EXHAUSTED")) {
-    return {
-      status: 429,
-      message: "Rate limit reached. Please wait a few seconds and try again.",
-    };
-  }
-  return {
-    status: status >= 400 && status < 600 ? status : 500,
-    message: "StudyBuddy couldn't process that request right now. Please try again.",
-  };
 }
 
 async function startServer() {
@@ -543,29 +482,89 @@ async function startServer() {
       parts.push({ text: promptSegments.join("\n\n") });
 
       const ai = getGenAIClient();
-      const response = await callGeminiWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
-          contents: { parts },
-          config: {
-            systemInstruction: buildSystemInstruction(language, eli15, hasSubstantialNotes),
-            responseMimeType: "application/json",
-            responseSchema: getResponseSchema(mode),
-          },
-        })
-      );
+      const wantsStream = Boolean(req.headers.accept?.includes("text/event-stream"));
+      const abortController = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
 
-      const rawText = (response.text ?? "").trim();
-      if (!rawText) {
-        res.status(502).json({ error: "Gemini returned an empty response. Please try again." });
-        return;
+      if (wantsStream) {
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders();
       }
 
-      const parsed = JSON.parse(rawText);
-      res.json({ result: { mode, ...parsed } });
+      const sendEvent = (payload: Record<string, unknown>) => {
+        if (wantsStream && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+
+      try {
+        const { data: response, model: modelUsed } = await callGeminiWithRetry({
+          signal: abortController.signal,
+          onRetry: (retryEvent) => {
+            sendEvent({ type: "retry", ...retryEvent });
+          },
+          execute: (model) =>
+            ai.models.generateContent({
+              model,
+              contents: { parts },
+              config: {
+                systemInstruction: buildSystemInstruction(language, eli15, hasSubstantialNotes),
+                responseMimeType: "application/json",
+                responseSchema: getResponseSchema(mode),
+                ...(model === PRIMARY_GEMINI_MODEL &&
+                (mode === "organise" || mode === "summary")
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+              },
+            }),
+        });
+
+        const rawText = (response.text ?? "").trim();
+        if (!rawText) {
+          const msg = "Gemini returned an empty response. Please try again.";
+          if (wantsStream) {
+            sendEvent({ type: "error", error: msg });
+            res.end();
+          } else {
+            res.status(502).json({ error: msg });
+          }
+          return;
+        }
+
+        const parsed = JSON.parse(rawText);
+        if (wantsStream) {
+          sendEvent({ type: "result", result: { mode, ...parsed }, model: modelUsed });
+          res.end();
+        } else {
+          res.json({ result: { mode, ...parsed }, model: modelUsed });
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const details = extractErrorDetails(err);
+        if (wantsStream) {
+          sendEvent({ type: "error", error: details.message });
+          res.end();
+        } else {
+          res.status(details.status).json({ error: details.message });
+        }
+      }
     } catch (err: unknown) {
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
+      const details = extractErrorDetails(err);
+      if (!res.headersSent) {
+        res.status(details.status).json({ error: details.message });
+      } else if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: "error", error: details.message })}\n\n`);
+        res.end();
+      }
     }
   });
 
@@ -589,24 +588,28 @@ async function startServer() {
           : "Write your feedback in clear English.";
 
       const ai = getGenAIClient();
-      const response = await callGeminiWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
-          contents: `Question: ${question}\nReference Answer (from provided material): ${modelAnswer}\nStudent's Answer: ${userAnswer}\n\nEvaluate whether the student's answer captures the core meaning of the reference answer without inventing outside facts.`,
-          config: {
-            systemInstruction: `You are grading a student's short-answer quiz response strictly against the provided Reference Answer. Do not introduce facts outside the reference answer. ${langInstruction}`,
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                isCorrect: { type: Type.BOOLEAN },
-                feedback: { type: Type.STRING },
+      const { data: response } = await callGeminiWithRetry({
+        execute: (model) =>
+          ai.models.generateContent({
+            model,
+            contents: `Question: ${question}\nReference Answer (from provided material): ${modelAnswer}\nStudent's Answer: ${userAnswer}\n\nEvaluate whether the student's answer captures the core meaning of the reference answer without inventing outside facts.`,
+            config: {
+              systemInstruction: `Grade strictly against the Reference Answer. ${langInstruction}`,
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  isCorrect: { type: Type.BOOLEAN },
+                  feedback: { type: Type.STRING },
+                },
+                required: ["isCorrect", "feedback"],
               },
-              required: ["isCorrect", "feedback"],
+              ...(model === PRIMARY_GEMINI_MODEL
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
             },
-          },
-        })
-      );
+          }),
+      });
 
       const parsed = JSON.parse((response.text ?? "{}").trim());
       res.json({
@@ -614,8 +617,8 @@ async function startServer() {
         feedback: typeof parsed.feedback === "string" ? parsed.feedback : "",
       });
     } catch (err: unknown) {
-      const mapped = mapGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
+      const details = extractErrorDetails(err);
+      res.status(details.status).json({ error: details.message });
     }
   });
 

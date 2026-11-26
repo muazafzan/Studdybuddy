@@ -29,12 +29,15 @@ export interface UIStrings {
   languageLabel: string;
   generateButton: string;
   generatingButton: string;
+  retryingButton: string;
   emptyTitle: string;
   emptySubtitle: string;
   samplesHeading: string;
   useSample: string;
   loadingTitle: string;
   loadingSubtitle: string;
+  retryingSubtitle: string;
+  retryingFallbackSubtitle: string;
   copyMarkdown: string;
   copied: string;
   exportTxt: string;
@@ -143,6 +146,7 @@ export const UI_COPY: Record<StudyLanguage, UIStrings> = {
     languageLabel: "Language",
     generateButton: "Generate Study Aid",
     generatingButton: "Generating...",
+    retryingButton: "Retrying ({attempt}/{max}) in {s}s...",
     emptyTitle: "Ready when your notes are",
     emptySubtitle:
       "Add your notes, upload a photo or file, or type a topic on the left, then pick a study format to begin.",
@@ -150,6 +154,9 @@ export const UI_COPY: Record<StudyLanguage, UIStrings> = {
     useSample: "Load sample",
     loadingTitle: "Preparing your study material",
     loadingSubtitle: "Reading strictly from what you provided...",
+    retryingSubtitle: "Retrying ({attempt}/{max})... API is busy, trying again in {s}s.",
+    retryingFallbackSubtitle:
+      "Retrying ({attempt}/{max})... Switching to Gemini Flash Lite in {s}s.",
     copyMarkdown: "Copy Text",
     copied: "Copied",
     exportTxt: "Download .md",
@@ -265,6 +272,7 @@ export const UI_COPY: Record<StudyLanguage, UIStrings> = {
     languageLabel: "Bahasa",
     generateButton: "Hasilkan Bahan",
     generatingButton: "Sedang menjana...",
+    retryingButton: "Cuba semula ({attempt}/{max}) dalam {s}s...",
     emptyTitle: "Sedia untuk membantu ulang kaji anda",
     emptySubtitle:
       "Masukkan nota, muat naik gambar atau fail, atau taip topik di sebelah kiri, kemudian pilih format ulang kaji.",
@@ -272,6 +280,10 @@ export const UI_COPY: Record<StudyLanguage, UIStrings> = {
     useSample: "Guna contoh",
     loadingTitle: "Menyediakan bahan ulang kaji anda",
     loadingSubtitle: "Membaca bahan yang anda berikan sahaja...",
+    retryingSubtitle:
+      "Cuba semula ({attempt}/{max})... API sibuk, cuba lagi dalam {s}s.",
+    retryingFallbackSubtitle:
+      "Cuba semula ({attempt}/{max})... Menukar ke Gemini Flash Lite dalam {s}s.",
     copyMarkdown: "Salin Teks",
     copied: "Disalin",
     exportTxt: "Muat turun .md",
